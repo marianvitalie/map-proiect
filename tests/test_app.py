@@ -1,6 +1,8 @@
+import io
 import pytest
+from botocore.exceptions import ClientError
 
-from src.app import APP_NAME, app, store, validate_contact
+from src.app import APP_NAME, Store, _get_s3_client_and_bucket, app, store, validate_contact
 
 
 @pytest.fixture
@@ -623,6 +625,129 @@ def test_admin_stats_authorized_success(client, monkeypatch):
     assert body["total"] == 1
     assert body["by_category"]["work"] == 1
     assert body["by_category"]["friends"] == 0
+
+
+class FakeS3Client:
+    """In-memory mock for boto3 S3 client used to verify persistence logic."""
+
+    def __init__(self, storage: dict[tuple[str, str], bytes], init_calls: list[dict] | None = None):
+        self.storage = storage
+        self.init_calls = init_calls
+
+    def put_object(self, Bucket: str, Key: str, Body: bytes, ContentType: str = ""):
+        self.storage[(Bucket, Key)] = Body
+
+    def get_object(self, Bucket: str, Key: str):
+        if (Bucket, Key) not in self.storage:
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "Not found"}}, "GetObject")
+        return {"Body": io.BytesIO(self.storage[(Bucket, Key)])}
+
+
+def test_s3_disabled_when_env_missing(monkeypatch):
+    for var in ("S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    s3_client, bucket = _get_s3_client_and_bucket()
+    assert s3_client is None
+    assert bucket is None
+
+    # Daca lipseste chiar si o singura variabila, persistenta ramane dezactivata
+    monkeypatch.setenv("S3_ENDPOINT", "https://example.r2.cloudflarestorage.com")
+    monkeypatch.setenv("S3_BUCKET", "map-bucket")
+    monkeypatch.setenv("S3_ACCESS_KEY", "key")
+    s3_client, bucket = _get_s3_client_and_bucket()
+    assert s3_client is None
+    assert bucket is None
+
+
+def test_s3_load_empty_bucket_starts_clean(monkeypatch):
+    storage: dict[tuple[str, str], bytes] = {}
+    monkeypatch.setenv("S3_ENDPOINT", "https://acct.r2.cloudflarestorage.com")
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk")
+    monkeypatch.setattr("src.app.boto3.client", lambda *args, **kwargs: FakeS3Client(storage))
+
+    fresh_store = Store()
+    assert fresh_store.next_id == 1
+    assert fresh_store.contacts == {}
+
+
+def test_s3_persists_and_reloads_across_restart(client, monkeypatch):
+    storage: dict[tuple[str, str], bytes] = {}
+    captured_configs: list[dict] = []
+
+    def fake_boto_client(service_name, **kwargs):
+        captured_configs.append({"service": service_name, **kwargs})
+        return FakeS3Client(storage)
+
+    monkeypatch.setenv("S3_ENDPOINT", "https://acct.r2.cloudflarestorage.com")
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak-test")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk-test")
+    monkeypatch.setattr("src.app.boto3.client", fake_boto_client)
+
+    # 1. Pornim curat, adaugam 2 contacte si stergem pe primul
+    assert client.post("/reset").status_code == 204
+    assert client.post(
+        "/contacts",
+        json={"name": "Ion Pop", "email": "ion@example.com", "phone": "0711111111", "category": "friends"},
+    ).status_code == 201
+    assert client.post(
+        "/contacts",
+        json={"name": "Ana Pop", "email": "Ana.Pop@Example.COM", "phone": "0722334455", "category": "work"},
+    ).status_code == 201
+    assert client.delete("/contacts/1").status_code == 204
+
+    # Verificam ca endpoint-ul si cheile din mediu au fost folosite corect
+    assert captured_configs[-1]["service"] == "s3"
+    assert captured_configs[-1]["endpoint_url"] == "https://acct.r2.cloudflarestorage.com"
+    assert captured_configs[-1]["aws_access_key_id"] == "ak-test"
+    assert captured_configs[-1]["aws_secret_access_key"] == "sk-test"
+
+    # 2. Simulam repornirea aplicatiei intr-o instanta noua Store()
+    reloaded = Store()
+    assert reloaded.next_id == 3
+    assert list(reloaded.contacts.keys()) == [2]
+    assert reloaded.contacts[2]["name"] == "Ana Pop"
+    assert reloaded.contacts[2]["email"] == "Ana.Pop@Example.COM"
+    assert reloaded.contacts[2]["phone"] == "0722334455"
+    assert reloaded.contacts[2]["category"] == "work"
+
+
+def test_s3_reset_persists_empty_state(client, monkeypatch):
+    storage: dict[tuple[str, str], bytes] = {}
+    monkeypatch.setenv("S3_ENDPOINT", "https://acct.r2.cloudflarestorage.com")
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk")
+    monkeypatch.setattr("src.app.boto3.client", lambda *args, **kwargs: FakeS3Client(storage))
+
+    client.post(
+        "/contacts",
+        json={"name": "Ana", "email": "ana@example.com", "phone": "0722334455", "category": "work"},
+    )
+    assert client.post("/reset").status_code == 204
+
+    reloaded = Store()
+    assert reloaded.next_id == 1
+    assert reloaded.contacts == {}
+
+
+def test_s3_load_reraises_unexpected_client_error(monkeypatch):
+    class FailingS3Client:
+        def get_object(self, Bucket: str, Key: str):
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Forbidden"}}, "GetObject")
+
+    monkeypatch.setenv("S3_ENDPOINT", "https://acct.r2.cloudflarestorage.com")
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk")
+    monkeypatch.setattr("src.app.boto3.client", lambda *args, **kwargs: FailingS3Client())
+
+    with pytest.raises(ClientError):
+        Store()
+
 
 
 

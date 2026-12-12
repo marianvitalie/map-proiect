@@ -4,9 +4,13 @@ Implements only the common contract: /health, /version, / and /reset.
 Add the routes required by your assigned theme in this file or in separate modules.
 """
 
+import json
 import os
 import time
 
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
 from flask import Flask, jsonify, request
 
 APP_NAME = "map-project"
@@ -19,6 +23,28 @@ app = Flask(__name__)
 
 VALID_CATEGORIES = {"family", "friends", "work", "other"}
 MAX_NAME_LENGTH = 50
+STATE_OBJECT_KEY = "contacts_state.json"
+
+
+def _get_s3_client_and_bucket():
+    """Creates an S3-compatible client when all required environment variables are set."""
+    endpoint = os.getenv("S3_ENDPOINT")
+    bucket = os.getenv("S3_BUCKET")
+    access_key = os.getenv("S3_ACCESS_KEY")
+    secret_key = os.getenv("S3_SECRET_KEY")
+
+    if not all([endpoint, bucket, access_key, secret_key]):
+        return None, None
+
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        region_name="auto",
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    )
+    return s3_client, bucket
 
 
 def validate_contact(data: dict) -> str | None:
@@ -67,10 +93,47 @@ class Store:
 
     def __init__(self) -> None:
         self.reset()
+        self.load()
 
     def reset(self) -> None:
         self.next_id = 1
         self.contacts: dict[int, dict] = {}
+
+    def save(self) -> None:
+        """Persists current contacts and next_id to S3-compatible storage if configured."""
+        s3_client, bucket = _get_s3_client_and_bucket()
+        if s3_client is None:
+            return
+
+        payload = json.dumps(
+            {"next_id": self.next_id, "contacts": self.contacts},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        s3_client.put_object(
+            Bucket=bucket,
+            Key=STATE_OBJECT_KEY,
+            Body=payload,
+            ContentType="application/json",
+        )
+
+    def load(self) -> None:
+        """Restores contacts and next_id from S3-compatible storage on startup."""
+        s3_client, bucket = _get_s3_client_and_bucket()
+        if s3_client is None:
+            return
+
+        try:
+            response = s3_client.get_object(Bucket=bucket, Key=STATE_OBJECT_KEY)
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code", "")
+            if error_code in {"NoSuchKey", "404", "NotFound"}:
+                return
+            raise
+
+        raw_data = response["Body"].read().decode("utf-8")
+        data = json.loads(raw_data)
+        self.contacts = {int(k): v for k, v in data.get("contacts", {}).items()}
+        self.next_id = int(data.get("next_id", 1))
 
 
 store = Store()
@@ -102,6 +165,7 @@ def create_contact():
         "category": data["category"],
     }
     store.contacts[contact_id] = contact
+    store.save()
 
     return jsonify(contact), 201
 
@@ -137,6 +201,7 @@ def delete_contact(contact_id: int):
     if contact_id not in store.contacts:
         return jsonify(error="not_found", message="Contact not found"), 404
     del store.contacts[contact_id]
+    store.save()
     return "", 204
 
 
@@ -191,6 +256,7 @@ def version():
 @app.post("/reset")
 def reset():
     store.reset()
+    store.save()
     return "", 204
 
 
